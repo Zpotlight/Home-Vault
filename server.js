@@ -1,6 +1,7 @@
 const express=require('express'),path=require('path'),crypto=require('crypto'),{Pool}=require('pg'),bcrypt=require('bcryptjs');
 const app=express(),PORT=process.env.PORT||3000;
 const pool=new Pool({connectionString:process.env.DATABASE_URL,ssl:process.env.DATABASE_URL?{rejectUnauthorized:false}:false});
+const TTL=1000*60*60*24*30,COOKIE='hv_session';
 
 async function initDB(){
   await pool.query(`
@@ -8,13 +9,10 @@ async function initDB(){
     CREATE TABLE IF NOT EXISTS records(id TEXT PRIMARY KEY,cat TEXT NOT NULL,data JSONB NOT NULL DEFAULT '{}',updated BIGINT NOT NULL DEFAULT EXTRACT(EPOCH FROM NOW())::BIGINT);
     CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,expires BIGINT NOT NULL);
   `);
-  // Clean expired sessions on startup
   await pool.query('DELETE FROM sessions WHERE expires < $1',[Date.now()]);
   console.log('DB ready');
 }
 
-const TTL=1000*60*60*24*30; // 30 days
-const COOKIE='hv_session';
 function makeToken(){return crypto.randomBytes(32).toString('hex');}
 
 app.use((req,res,next)=>{
@@ -24,7 +22,7 @@ app.use((req,res,next)=>{
   next();
 });
 app.use(express.json({limit:'4mb'}));
-app.use((req,res,next)=>{res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('Service-Worker-Allowed','/');next();});
+app.use((_req,res,next)=>{res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('Service-Worker-Allowed','/');next();});
 app.use(express.static(path.join(__dirname,'public'),{setHeaders(res,fp){
   if(fp.endsWith('index.html')||fp.endsWith('sw.js'))res.setHeader('Cache-Control','no-cache,no-store,must-revalidate');
 }}));
@@ -34,35 +32,33 @@ function getToken(req){return req.cookies[COOKIE]||req.headers['x-vault-token']|
 async function isAuthed(req){
   const tok=getToken(req);
   if(!tok)return false;
-  const r=await pool.query('SELECT expires FROM sessions WHERE token=$1',[tok]);
-  if(r.rowCount===0)return false;
-  if(Date.now()>r.rows[0].expires){
-    await pool.query('DELETE FROM sessions WHERE token=$1',[tok]);
-    return false;
-  }
-  // Slide expiry
-  await pool.query('UPDATE sessions SET expires=$1 WHERE token=$2',[Date.now()+TTL,tok]);
-  return true;
+  try{
+    const r=await pool.query('SELECT expires FROM sessions WHERE token=$1',[tok]);
+    if(r.rowCount===0)return false;
+    if(Date.now()>Number(r.rows[0].expires)){
+      await pool.query('DELETE FROM sessions WHERE token=$1',[tok]);
+      return false;
+    }
+    await pool.query('UPDATE sessions SET expires=$1 WHERE token=$2',[Date.now()+TTL,tok]);
+    return true;
+  }catch{return false;}
 }
 
 async function createSession(res){
   const token=makeToken();
-  await pool.query('INSERT INTO sessions(token,expires) VALUES($1,$2)',[token,Date.now()+TTL]);
-  res.setHeader('Set-Cookie',`${COOKIE}=${token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=${Math.floor(TTL/1000)}`);
+  await pool.query('INSERT INTO sessions(token,expires) VALUES($1,$2) ON CONFLICT(token) DO UPDATE SET expires=$2',[token,Date.now()+TTL]);
+  res.setHeader('Set-Cookie',`${COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(TTL/1000)}`);
   return token;
 }
-
-function clearCookie(res){res.setHeader('Set-Cookie',`${COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0`);}
+function clearCookie(res){res.setHeader('Set-Cookie',`${COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`);}
 
 app.get('/api/session',async(req,res)=>{
-  try{res.json({authed:await isAuthed(req)});}catch(e){res.json({authed:false});}
+  try{res.json({authed:await isAuthed(req)});}catch{res.json({authed:false});}
 });
-
 app.get('/api/status',async(req,res)=>{
   try{const r=await pool.query("SELECT 1 FROM config WHERE key='pin_hash'");res.json({configured:r.rowCount>0});}
   catch(e){res.status(500).json({error:'db_error',detail:e.message});}
 });
-
 app.post('/api/setup',async(req,res)=>{
   try{
     const ex=await pool.query("SELECT 1 FROM config WHERE key='pin_hash'");
@@ -75,7 +71,6 @@ app.post('/api/setup',async(req,res)=>{
     res.json({ok:true});
   }catch(e){res.status(500).json({error:'db_error',detail:e.message});}
 });
-
 app.post('/api/unlock',async(req,res)=>{
   try{
     const r=await pool.query("SELECT value FROM config WHERE key='pin_hash'");
@@ -86,14 +81,11 @@ app.post('/api/unlock',async(req,res)=>{
     res.json({ok:true});
   }catch(e){res.status(500).json({error:'db_error',detail:e.message});}
 });
-
 app.post('/api/lock',async(req,res)=>{
   const tok=getToken(req);
   if(tok)await pool.query('DELETE FROM sessions WHERE token=$1',[tok]).catch(()=>{});
-  clearCookie(res);
-  res.json({ok:true});
+  clearCookie(res);res.json({ok:true});
 });
-
 app.get('/api/records',async(req,res)=>{
   if(!await isAuthed(req))return res.status(401).json({error:'unauth'});
   try{
@@ -103,7 +95,6 @@ app.get('/api/records',async(req,res)=>{
     res.json(out);
   }catch(e){res.status(500).json({error:'db_error',detail:e.message});}
 });
-
 app.put('/api/records/:id',async(req,res)=>{
   if(!await isAuthed(req))return res.status(401).json({error:'unauth'});
   try{
@@ -117,14 +108,12 @@ app.put('/api/records/:id',async(req,res)=>{
     res.json({ok:true});
   }catch(e){res.status(500).json({error:'db_error',detail:e.message});}
 });
-
 app.delete('/api/records/:id',async(req,res)=>{
   if(!await isAuthed(req))return res.status(401).json({error:'unauth'});
   try{await pool.query('DELETE FROM records WHERE id=$1',[req.params.id]);res.json({ok:true});}
   catch(e){res.status(500).json({error:'db_error',detail:e.message});}
 });
-
-app.get('*',(req,res)=>res.sendFile(path.join(__dirname,'public','index.html')));
+app.get('*',(_req,res)=>res.sendFile(path.join(__dirname,'public','index.html')));
 
 initDB()
   .then(()=>app.listen(PORT,()=>console.log(`Vault :${PORT}`)))
